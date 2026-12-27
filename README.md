@@ -37,11 +37,12 @@ spec:
 ```
 
 ```sh
-rollcall plan -f examples/web.yaml     # show what would change
-rollcall apply -f examples/web.yaml    # make the changes once
-rollcall run -f examples/web.yaml      # keep the jails matching the file
+rollcall diff -f examples/web.yaml     # show what would change
+rollcall apply -f examples/web.yaml    # set what should be running
 rollcall get jails                     # list managed jails
 rollcall delete -f examples/web.yaml   # remove the jails in the file
+
+rollcall agent                         # background service that keeps jails matching
 ```
 
 ## If you know Kubernetes
@@ -50,13 +51,15 @@ rollcall delete -f examples/web.yaml   # remove the jails in the file
 |---|---|---|
 | Pod | Jail | Version one |
 | Container image | ZFS snapshot | Version one |
-| Controller loop | `rollcall run` | Version one |
+| Kubelet and controllers | `rollcall agent` | Version one |
 | Volumes | `nullfs` mounts and ZFS datasets | Version one |
 | Resource limits | `rctl` | Version one |
-| Pod networking | VNET jails | Version one |
-| Deployment and replicas | Deployment | Later |
-| Service | `pf` redirects | Later |
-| API server, scheduler, kubelet | API server, scheduler, host agent | Later |
+| Pod networking | VNET jails, one IP each | Version one |
+| Deployment and replicas | Deployment | Version two |
+| Service | Load balancing through `pf` | Version two |
+| Readiness probes | Health checks | Version two |
+| Ingress | HTTP routing by host and path | Later |
+| API server and scheduler | API server and scheduler | Later |
 
 Rollcall borrows the ideas and the shape of the YAML. It isn't compatible with
 `kubectl`, Helm charts or existing Kubernetes manifests.
@@ -64,21 +67,66 @@ Rollcall borrows the ideas and the shape of the YAML. It isn't compatible with
 ## How it works
 
 ```text
-YAML files ──> want ──┐
-                      ├──> diff ──> actions ──> zfs, jail
-jls, zfs ────> have ──┘
+rollcall apply ──> want ──┐
+                          ├──> diff ──> actions ──> zfs, jail, pf
+jls, zfs ────────> have ──┘
 ```
 
-`rollcall run` repeats this every 10 seconds.
+`apply` saves what you want. The agent on the host compares that with what's
+running every 10 seconds and fixes any difference.
 
 - **An image is a ZFS snapshot.** Each jail runs from its own clone, so creating
   one is nearly instant.
-- **The file is the whole list.** Unlike `kubectl apply`, Rollcall removes jails
-  it manages that are no longer in the file. Run `plan` first to see what goes.
+- **Removing is explicit.** As in Kubernetes, `apply` adds and updates. Jails go
+  away when you `delete` them.
 - **Rollcall only removes what it made.** Its clones carry a
   `rollcall:managed=yes` ZFS property, and it won't destroy a dataset without it.
 - **Changes replace jails.** When a jail's YAML changes, Rollcall recreates the
   jail. Keep data you care about outside the image.
+
+## Load balancing
+
+*Planned for version two.*
+
+A Deployment runs several copies of a jail. A Service spreads traffic across
+them:
+
+```yaml
+apiVersion: rollcall/v1alpha1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  replicas: 3
+  template:
+    labels: { app: web }
+    image: nginx@v1
+    command: ["nginx", "-g", "daemon off;"]
+---
+apiVersion: rollcall/v1alpha1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector: { app: web }
+  port: 80
+  targetPort: 80
+```
+
+```text
+                          ┌──> web-1  10.0.0.10
+client ──> host:80 ──> pf ├──> web-2  10.0.0.11
+                          └──> web-3  10.0.0.12
+```
+
+- **`pf` does the balancing.** New connections go to each healthy jail in turn.
+- **Health checks decide who gets traffic.** A jail that stops answering is taken
+  out of the `pf` table and put back when it recovers.
+- **Your firewall rules stay yours.** Rollcall keeps its rules in its own `pf`
+  anchor.
+
+This balances connections, not HTTP requests, so it can't route by hostname or
+path. At first it will only cover traffic from outside the host.
 
 ## Requirements
 
@@ -114,14 +162,27 @@ Tests use a fake command runner, so they don't need FreeBSD.
 ## Project layout
 
 ```text
-main.go               commands: plan, apply, run, get, delete
-internal/config       read and validate the YAML
-internal/system       run commands (faked in tests)
-internal/zfs          clone and destroy datasets
-internal/jail         list, start and stop jails
-internal/reconcile    diff and the main loop
-images/               image build scripts
-examples/             sample YAML files
+main.go                 commands: diff, apply, get, delete, agent
+internal/
+  api/                  one file per kind
+    jail.go
+    deployment.go       (version two)
+    service.go          (version two)
+  config/               read and validate the YAML
+  store/                saved YAML and assigned IPs
+  system/               run commands (faked in tests)
+  zfs/                  clone and destroy datasets
+  jail/                 list, start and stop jails
+  network/              bridge, VNET and one IP per jail
+  health/               check that a jail is answering (version two)
+  pf/                   load balancer rules and tables (version two)
+  controller/
+    loop.go             the main loop
+    jail.go             keeps each jail matching its YAML
+    deployment.go       keeps the right number of copies (version two)
+    service.go          sends healthy jails to pf (version two)
+images/                 image build scripts
+examples/               sample YAML files
 ```
 
 ## Roadmap
@@ -132,16 +193,23 @@ examples/             sample YAML files
 - [ ] Command runner with a fake for tests
 - [ ] Clone and destroy ZFS datasets safely
 - [ ] Start, stop and list jails
-- [ ] `plan`, `apply`, `get` and `delete`
-- [ ] `run`, with a growing delay for jails that keep crashing
+- [ ] `diff`, `apply`, `get` and `delete`
+- [ ] `agent`, with a growing delay for jails that keep crashing
 - [ ] Mounts, environment variables and logs
-- [ ] VNET networking and `rctl` limits
+- [ ] VNET networking with one IP per jail
+- [ ] `rctl` limits
 - [ ] `rc.d` service
+
+**Version two: load balancing**
+
+- [ ] Labels and Deployments with replicas
+- [ ] Services through `pf`
+- [ ] Health checks
+- [ ] Reaching a Service from jails on the same host
 
 **Later: a cluster**
 
-- [ ] Deployments with replicas
-- [ ] Services through `pf`
+- [ ] HTTP routing by host and path
 - [ ] OCI images
 - [ ] API server and an agent on each host
 - [ ] Scheduler that picks a host for each jail
