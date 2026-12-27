@@ -1,0 +1,7 @@
+apiVersion: rollcall/v1alpha1
+kind: Jail
+metadata:
+  name: web1
+spec:
+  image: nginx@v1
+  command: ["nginx", "-g", "daemon off;"]
